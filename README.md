@@ -101,7 +101,7 @@ automatically — newest `RETENTION_RUNS` kept (default 50, `0` = keep forever).
   are stored as rows too, so gaps are visible, not silent.
 - `WEBHOOK_URL=...` — POST on **P1 / P2 / CAPTURE FAILED** (Slack-compatible `{text, findings}`)
 - `DINGTALK_WEBHOOK=...` — DingTalk robot: one markdown card per run with a findings table (**notifies on P1–P4 + CAPTURE FAILED; only a fully clean run is silent**). Set `PUBLIC_BASE_URL` for the dashboard link; keyword filter must include `TR`.
-- `API_TOKEN=...` — UI/API require `?token=` or `X-API-Token` header (UI prompts once)
+- `DASHBOARD_SSO_SECRET` + `DASHBOARD_URL` — **the login**: unauthenticated users are redirected to the TechRisk Portal (techrisk-dashboard, which runs Entra SSO), sign in there, and come back to this app already signed in — one login total, no separate accounts here. The secret must match the portal's `TECHRISK_MONITOR_SSO_SECRET`. Sessions are in-memory — a restart logs everyone out (re-login is a silent bounce while the portal session lives).
 - `CAPTURE_DAILY_AT=07:05` + `CAPTURE_ARGS="--modules all"` + `TZ=Asia/Jakarta` —
   the web container runs the capture itself every day; **no host cron needed**:
   `docker compose up -d web` is then the entire server deployment.
@@ -119,8 +119,10 @@ npm run server            # or: node src/server.js   → http://localhost:8080
 Single-file dashboard, hand-rolled CSS — no dependencies, no build step:
 request-capture form (modules + windows, inline validation), re-run from
 history, filters kept in the URL, live status pill, run history with
-per-module P-level badges, screenshot gallery with lightbox zoom. Screenshot your own UI any time: `node src/snap-ui.js [url] [token]`.
+per-module P-level badges, screenshot gallery with lightbox zoom. Everything except `/healthz` and the `/auth/*` routes requires the session cookie. Screenshot your own UI any time: `node src/snap-ui.js [url] [sid]` — `sid` is your session cookie from devtools, so the shot shows the real dashboard.
 
+- `GET  /healthz` — unauthenticated liveness probe (healthcheck + install/update scripts)
+- `GET  /api/me` — signed-in user (name, email)
 - `GET  /api/runs` — list all runs with per-module incident summaries
 - `GET  /api/runs/<dir>` — full incidents.json for a run
 - `POST /api/capture?args=--modules all --from 2026-08-18 --to 2026-08-19` — trigger a run
@@ -148,7 +150,7 @@ bash install.sh                                      # → http://localhost:8080
 
 The `web` service has `restart: unless-stopped` (auto-starts after an instance
 reboot or Docker restart), `init: true` (reaps chromium — no ghost browsers if
-a capture is killed), and a healthcheck on `/api/modules`. `WEB_PORT` overrides
+a capture is killed), and a healthcheck on `/healthz`. `WEB_PORT` overrides
 the host port (default 8080). Validated on colima (arm64): the session file
 moves between native and container runs freely. Slower site moments can be
 tuned with `CAPTURE_TABLE_TIMEOUT_MS` (default 90000).

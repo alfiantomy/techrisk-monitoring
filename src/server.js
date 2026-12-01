@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { runCapture, requestAbort } from './main.js';
@@ -14,7 +15,15 @@ import yazl from 'yazl';
 const PORT = process.env.PORT || 8080;
 const OUTPUT_ROOT = path.resolve(DATA_DIR);
 const WEB_ROOT = path.resolve('web');
-const API_TOKEN = process.env.API_TOKEN || null; // set to require ?token= / X-API-Token
+const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || 'http://localhost:8080';
+const COOKIE_SECURE = PUBLIC_BASE_URL.startsWith('https');
+const SESSION_TTL_MS = 24 * 3600 * 1000; // ~a workday, refreshed on activity
+
+// ── login goes through techrisk-dashboard: it (running Entra SSO) mints a
+// signed single-use link that starts a session here — one login total, no
+// Entra registration on this side
+const DASH_SECRET = process.env.DASHBOARD_SSO_SECRET || '';
+const DASHBOARD_URL = process.env.DASHBOARD_URL || '';
 
 // Daily incremental backup of new runs (see backupNewRuns at the bottom).
 const BACKUP_DIR = process.env.BACKUP_DIR === '' ? null : process.env.BACKUP_DIR || path.join(OUTPUT_ROOT, 'backups');
@@ -100,6 +109,97 @@ const json = (res, code, body) => {
   res.writeHead(code, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
 };
+
+// ── login via the TechRisk Portal — opaque server-side sessions; the cookie
+// only carries the key. ponytail: sessions are in-memory — a restart logs
+// everyone out (re-login is one silent bounce while the browser holds the
+// portal session); move to a persisted store if that ever matters.
+const sessions = new Map(); // sid → { name, email, expiresAt }
+const usedLinks = new Map(); // link jti → expMs — a dashboard link signs in exactly once
+
+const rnd = (n = 32) => crypto.randomBytes(n).toString('base64url');
+
+// no cookie lib — one Cookie header of k=v pairs is all this app ever parses
+function parseCookies(req) {
+  const out = {};
+  for (const pair of String(req.headers.cookie || '').split(';')) {
+    const i = pair.indexOf('=');
+    if (i > 0) out[pair.slice(0, i).trim()] = pair.slice(i + 1).trim();
+  }
+  return out;
+}
+
+const cookieHeader = (sid) =>
+  `sid=${sid}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}${COOKIE_SECURE ? '; Secure' : ''}`;
+
+// valid session → user + sliding refresh (setHeader merges into every later
+// writeHead, SSE included); missing/expired → null.
+function requireSession(req, res) {
+  const sid = parseCookies(req).sid;
+  const s = sid && sessions.get(sid);
+  if (!s) return null;
+  if (s.expiresAt < Date.now()) { sessions.delete(sid); return null; }
+  s.expiresAt = Date.now() + SESSION_TTL_MS;
+  res.setHeader('Set-Cookie', cookieHeader(sid));
+  return s;
+}
+
+function loginRedirect(req, res) {
+  if (requireSession(req, res)) { res.writeHead(302, { Location: '/' }); return res.end(); } // already in
+  if (!DASH_SECRET || !DASHBOARD_URL) {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end('login is via the TechRisk Portal — set DASHBOARD_SSO_SECRET + DASHBOARD_URL to enable it');
+  }
+  // the portal's /monitor/redirect bounces guests to its login page and brings
+  // them back signed in (Laravel url.intended round-trip) — one login, on the portal
+  res.writeHead(302, { Location: new URL('/monitor/redirect', DASHBOARD_URL).href });
+  return res.end();
+}
+
+function logout(req, res) {
+  sessions.delete(parseCookies(req).sid);
+  // plain page, not a redirect to /auth/login — the portal's still-live session
+  // would mint a fresh link and sign the user right back in, hiding the logout
+  res.setHeader('Set-Cookie', `sid=; HttpOnly; Path=/; SameSite=Lax${COOKIE_SECURE ? '; Secure' : ''}; Max-Age=0`);
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  return res.end('Signed out of TechRisk Monitor. Your TechRisk Portal session is untouched — '
+    + 'reopen the monitor from the portal (or just visit it again) to sign in.');
+}
+
+// Link-in from the dashboard: token = base64url(JSON claims) + '.' + hex HMAC.
+// Claims: { name, email, jti, exp } — exp in unix seconds (60 s window is plenty
+// for a redirect click). Signature checked timing-safe; jti marks it single-use.
+function exchangeLogin(req, res, url) {
+  if (!DASH_SECRET) {
+    res.writeHead(503, { 'Content-Type': 'text/plain' });
+    return res.end('dashboard link-in is not configured — set DASHBOARD_SSO_SECRET');
+  }
+  const token = url.searchParams.get('token') || '';
+  const dot = token.lastIndexOf('.');
+  const body = dot < 0 ? '' : token.slice(0, dot);
+  const given = Buffer.from(dot < 0 ? '' : token.slice(dot + 1), 'hex');
+  const expect = Buffer.from(crypto.createHmac('sha256', DASH_SECRET).update(body).digest('hex'), 'hex');
+  const claims = given.length === expect.length && crypto.timingSafeEqual(given, expect)
+    ? (() => { try { return JSON.parse(Buffer.from(body, 'base64url').toString('utf-8')); } catch { return null; } })()
+    : null;
+  if (!claims || typeof claims.exp !== 'number' || claims.exp < Date.now() / 1000) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('link invalid or expired — open TechRisk Monitor from the TechRisk Portal again');
+  }
+  const jti = claims.jti || body;
+  for (const [k, v] of usedLinks) if (v < Date.now()) usedLinks.delete(k);
+  if (usedLinks.has(jti)) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('link already used — open TechRisk Monitor from the TechRisk Portal again');
+  }
+  usedLinks.set(jti, claims.exp * 1000);
+  const sid = rnd();
+  for (const [k, v] of sessions) if (v.expiresAt < Date.now()) sessions.delete(k);
+  sessions.set(sid, { name: claims.name || claims.email || 'user', email: claims.email || '' });
+  res.setHeader('Set-Cookie', cookieHeader(sid));
+  res.writeHead(302, { Location: '/' });
+  return res.end();
+}
 
 // Runs are immutable once written — cache the parsed incidents.json keyed on
 // mtime so each /api/runs request doesn't re-read every retained run's
@@ -246,13 +346,23 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const route = `${req.method} ${url.pathname}`;
 
-  // Token gate: static UI passes; everything else needs the token when set.
-  if (API_TOKEN && route !== 'GET /' && !route.startsWith('GET /ui')) {
-    const token = url.searchParams.get('token') || req.headers['x-api-token'];
-    if (token !== API_TOKEN) return json(res, 401, { error: 'unauthorized' });
-  }
-
   try {
+    // auth routes + healthz — no session needed
+    if (route === 'GET /healthz') return json(res, 200, { ok: true });
+    if (route === 'GET /auth/login') return loginRedirect(req, res);
+    if (route === 'GET /auth/exchange') return exchangeLogin(req, res, url);
+    if (route === 'GET /auth/logout') return logout(req, res);
+
+    // session gate: json 401 for api + screenshots, browser 302 to login otherwise
+    const user = requireSession(req, res);
+    if (!user) {
+      if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/output/'))
+        return json(res, 401, { error: 'unauthorized' });
+      res.writeHead(302, { Location: '/auth/login' });
+      return res.end();
+    }
+    if (route === 'GET /api/me') return json(res, 200, { name: user.name, email: user.email });
+
     if (route === 'GET /api/runs') return json(res, 200, listRuns());
 
     if (req.method === 'GET' && url.pathname.startsWith('/api/runs/')) {
@@ -349,6 +459,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (route === 'GET /api/events') {
+      // a connection opened before the session expired keeps streaming until it
+      // drops — read-only; any page interaction 401s and the UI redirects to login
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',

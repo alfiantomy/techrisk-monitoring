@@ -21,7 +21,7 @@ techrisk-capture automates incident capture from the DANA Optimus monitor (`moni
 ## Operating Context
 
 - Capture runs: on demand from the UI/CLI, or scheduled (`CAPTURE_DAILY_AT`, default 07:05, `TZ=Asia/Jakarta` in Docker).
-- Deployment: Docker Compose inside the company VPN; the web UI is intentionally token-less there (`API_TOKEN` unset). Token support exists for other deployments.
+- Deployment: Docker Compose inside the company VPN; login is mediated by the TechRisk Portal (techrisk-dashboard, Entra SSO) — visitors are bounced to the portal's login and return signed in; the monitor keeps no accounts of its own. Roles (admin/operator/read-only) are a planned follow-up.
 - Upstream site is unreliable: chart detail views randomly fail server-side (500s, chart JS crashes). The capture layer retries and records honest no-data entries; see `AUDIT.md`.
 - Terminology: baseline (from) vs compare (to) dates, windows (`FROM,TO,START,END`, multiple per run, add next day when an incident crosses midnight), modules `trade_trends` / `cashout` / `va_topup` / `x2x` (va_topup keeps only ~3 days of queryable data), P-levels where worst window wins and durations add up.
 

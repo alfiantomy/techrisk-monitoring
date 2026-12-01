@@ -34,7 +34,7 @@ services:
       - ./sessions:/app/sessions
       - ./output:/app/output
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/modules >/dev/null 2>&1 || curl -fs http://localhost:8080/api/modules >/dev/null 2>&1 || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz >/dev/null 2>&1 || curl -fs http://localhost:8080/healthz >/dev/null 2>&1 || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

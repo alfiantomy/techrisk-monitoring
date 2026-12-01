@@ -154,14 +154,12 @@
   .delta-chip.neg { background: #f7e3e6; color: var(--sev-1); }
   .delta-chip.pos { background: var(--ok-tint); color: var(--ok-ink); }
 
-  /* lightbox + token entry: native <dialog> — Escape, focus trap, aria-modal for free */
-  dialog.lb, dialog.tok { border: 0; padding: 0; background: none; }
-  dialog.lb::backdrop, dialog.tok::backdrop { background: #1f2530b3; animation: bkfade 240ms ease-out both; }
+  /* lightbox: native <dialog> — Escape, focus trap, aria-modal for free */
+  dialog.lb { border: 0; padding: 0; background: none; }
+  dialog.lb::backdrop { background: #1f2530b3; animation: bkfade 240ms ease-out both; }
   dialog.lb img { max-width: 92vw; max-height: 88vh; border-radius: 8px; background: #fff;
                   cursor: zoom-out; box-shadow: 0 24px 80px #0006; }
-  dialog.tok form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
-                    padding: var(--s4); width: 340px; display: grid; gap: var(--s3); }
-  dialog.lb[open] img, dialog.tok[open] form { animation: pop-in 240ms var(--ease-out); }
+  dialog.lb[open] img { animation: pop-in 240ms var(--ease-out); }
   @keyframes bkfade { from { opacity: 0; } }
 
   /* skeletons, not spinners */
@@ -195,8 +193,8 @@
     .row-head, .chev, .btn { transition: none; } .pill.busy .dot { animation: none; }
     .row-body, #request-form { transition: none; } /* instant reveal, same end state */
     .hero.fresh, .hero.fresh .hero-level, .win, .step-log > div,
-    dialog.lb[open] img, dialog.tok[open] form,
-    dialog.lb::backdrop, dialog.tok::backdrop, .legend-pop.show { animation: none; }
+    dialog.lb[open] img,
+    dialog.lb::backdrop, .legend-pop.show { animation: none; }
     .shot-grid img { transition: none; opacity: 1; }
   }
 
@@ -262,7 +260,8 @@
     <div class="spacer"></div>
     <span id="sse-pill" class="pill"><span class="dot"></span><span id="sse-text">connecting</span></span>
     <span id="status-pill" class="pill"><span class="dot"></span><span id="status-text">…</span></span>
-    <button id="login" class="btn" style="display:none">Token</button>
+    <span id="user" class="muted" style="font-size:12px"></span>
+    <button id="logout" class="btn" style="display:none">Sign out</button>
     <span id="sr-status" class="sr" role="status" aria-live="polite"></span>
   </div>
 </header>
@@ -357,16 +356,6 @@
 </div>
 
 <dialog class="lb" id="lightbox" aria-label="Screenshot viewer"></dialog>
-<dialog class="tok" id="token-dialog" aria-label="API token">
-  <form method="dialog">
-    <label class="flabel" for="tok-input">API token</label>
-    <input class="ctl" id="tok-input" autocomplete="off">
-    <div style="display:flex;gap:8px;justify-content:flex-end">
-      <button type="submit" class="btn primary" value="save">Save</button>
-      <button type="submit" class="btn" value="cancel">Cancel</button>
-    </div>
-  </form>
-</dialog>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -378,26 +367,13 @@ const shotLd = (e) => { if (e.target.matches?.('.shot-grid img')) e.target.class
 document.addEventListener('load', shotLd, true);
 document.addEventListener('error', shotLd, true);
 
-// Token-aware fetch (server requires one when API_TOKEN is set).
-const token = () => localStorage.getItem('token');
-const qs = (p) => token() ? p + (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token()) : p;
+// Cookie-authenticated fetch — the session lives in an HttpOnly cookie the
+// browser sends on its own. On 401 the session is gone: redirect to login and
+// throw so the caller's script stops (every caller already .catch()es).
 async function api(path, opts = {}) {
-  const headers = { ...(opts.headers || {}) };
-  if (token()) headers['X-API-Token'] = token();
-  const r = await fetch(path, { ...opts, headers });
-  if (r.status === 401 && !opts._retried) {
-    const t = await askToken();
-    if (t) { localStorage.setItem('token', t); return api(path, { ...opts, _retried: true }); }
-  }
+  const r = await fetch(path, opts);
+  if (r.status === 401) { location.href = '/auth/login'; throw new Error('signed out'); }
   return r;
-}
-// Token entry as a native <dialog> (method="dialog" form): Enter saves, Escape cancels.
-function askToken() {
-  const dlg = $('#token-dialog'), input = $('#tok-input');
-  input.value = token() || '';
-  dlg.showModal();
-  return new Promise(res => dlg.addEventListener('close', () =>
-    res(dlg.returnValue === 'save' && input.value.trim() ? input.value.trim() : null), { once: true }));
 }
 
 const LEVEL_RANK = { P1: 6, 'CAPTURE FAILED': 5, P2: 4, P3: 3, P4: 2, 'No Incident': 1 };
@@ -607,8 +583,8 @@ function rerun(run) {
   submitCapture(args, e.modules);
 }
 
-// Downloads go through fetch so the token stays in a header, never a URL.
-// Failure feeds back at the point of action — the button itself becomes the retry.
+// Downloads go through fetch so failure feeds back at the point of action —
+// the button itself becomes the retry.
 async function downloadUrl(path, name, btn) {
   const r = await api(path).catch(() => null);
   if (!r || !r.ok) {
@@ -763,7 +739,6 @@ async function load() {
   let r;
   try {
     r = await api('/api/runs');
-    if (r.status === 401) { $('#runs').innerHTML = '<div class="hero empty" style="padding:24px">Set your API token (button top-right).</div>'; pollStatus(); return; }
     allRuns = await r.json();
   } catch {
     $('#pager').innerHTML = '';
@@ -877,7 +852,7 @@ async function loadShots(dir) {
     const val = r2.hasData ? `${fmt(r2.value1)} → ${fmt(r2.value2)} (${pctv}%)` : (r2.reason || 'no data');
     return `
     <figure>
-      <div class="imgbox"><img loading="lazy" src="${qs('/' + r2.screenshot)}" alt="${esc(disp(r2.module) + ' chart, ' + dates + ': ' + val)}"></div>
+      <div class="imgbox"><img loading="lazy" src="${'/' + r2.screenshot}" alt="${esc(disp(r2.module) + ' chart, ' + dates + ': ' + val)}"></div>
       <figcaption class="shot-cap">
         <div class="ctx"><span class="mod">${disp(r2.module)}</span> · ${compact}</div>
         ${r2.hasData
@@ -904,9 +879,7 @@ lb.addEventListener('click', (e) => { if (e.target === lb || e.target.tagName ==
 async function pollStatus() {
   let s = {};
   try {
-    const r = await api('/api/status');
-    s = await r.json().catch(() => ({}));
-    $('#login').style.display = (!token() && r.status === 401) ? '' : 'none';
+    s = await (await api('/api/status')).json().catch(() => ({}));
   } catch { return false; }
   const pill = $('#status-pill'), txt = $('#status-text');
   if (s.running) { pill.className = 'pill busy'; txt.textContent = s.queueLength ? `capture running · ${s.queueLength} queued` : 'capture running'; return true; }
@@ -915,11 +888,17 @@ async function pollStatus() {
   else { pill.className = 'pill'; txt.textContent = 'idle'; }
   return s.running;
 }
-$('#login').onclick = () => askToken().then(t => { if (t) { localStorage.setItem('token', t); load(); } });
+// Who's signed in — chip + Sign out appear once /api/me answers.
+api('/api/me').then(r => r.ok ? r.json() : null).then(me => {
+  if (!me) return;
+  $('#user').textContent = me.name;
+  $('#logout').style.display = '';
+});
+$('#logout').onclick = () => location.href = '/auth/logout';
 
 // ── seamless updates: SSE ────────────────────────────────────────────────
 function startEvents() {
-  const es = new EventSource(qs('/api/events'));
+  const es = new EventSource('/api/events');
   es.onopen = () => { $('#sse-pill').className = 'pill live'; $('#sse-text').textContent = 'live'; };
   es.onerror = () => {
     $('#sse-pill').className = 'pill'; $('#sse-text').textContent = 'reconnecting';

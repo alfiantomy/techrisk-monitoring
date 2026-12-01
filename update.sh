@@ -23,7 +23,7 @@ docker compose up -d --remove-orphans web
 # 3. Wait for health
 WEB_PORT="${WEB_PORT:-8080}"
 for i in $(seq 1 30); do
-  curl -fs "http://localhost:${WEB_PORT}/api/modules" >/dev/null 2>&1 && { say "Up: http://localhost:${WEB_PORT}"; break; }
+  curl -fs "http://localhost:${WEB_PORT}/healthz" >/dev/null 2>&1 && { say "Up: http://localhost:${WEB_PORT}"; break; }
   [ "$i" = 30 ] && { echo "not healthy yet — check: docker compose logs web"; exit 1; }
   sleep 2
 done

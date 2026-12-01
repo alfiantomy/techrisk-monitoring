@@ -137,8 +137,8 @@ docker compose up -d web
 # ── 5. Wait for health ──────────────────────────────────────────────────────
 say "Waiting for the web UI on :${WEB_PORT} …"
 for i in $(seq 1 30); do
-  if curl -fs "http://localhost:${WEB_PORT}/api/modules" >/dev/null 2>&1; then
-    say "Up: http://localhost:${WEB_PORT}  (healthcheck: /api/modules)"
+  if curl -fs "http://localhost:${WEB_PORT}/healthz" >/dev/null 2>&1; then
+    say "Up: http://localhost:${WEB_PORT}  (healthcheck: /healthz)"
     say "Logs:      docker compose logs -f web"
     say "Capture:   open the UI → New capture, or: docker compose run --rm capture --modules all"
     exit 0
