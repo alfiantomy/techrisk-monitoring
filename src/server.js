@@ -151,13 +151,16 @@ function loginRedirect(req, res) {
     return res.end('login is via the TechRisk Portal — set DASHBOARD_SSO_SECRET + DASHBOARD_URL to enable it');
   }
   // the portal's /monitor/redirect bounces guests to its login page and brings
-  // them back signed in (Laravel url.intended round-trip) — one login, on the portal
-  res.writeHead(302, { Location: new URL('/monitor/redirect', DASHBOARD_URL).href });
+  // them back signed in (Laravel url.intended round-trip) — one login, on the portal.
+  // via=monitor tags the entry point, so logout can send the next login back here.
+  res.writeHead(302, { Location: new URL('/monitor/redirect?via=monitor', DASHBOARD_URL).href });
   return res.end();
 }
 
 function logout(req, res) {
-  sessions.delete(parseCookies(req).sid);
+  const sid = parseCookies(req).sid;
+  const entry = sid && sessions.get(sid)?.entry === 'monitor' ? 'monitor' : 'portal';
+  sessions.delete(sid);
   res.setHeader('Set-Cookie', `sid=; HttpOnly; Path=/; SameSite=Lax${COOKIE_SECURE ? '; Secure' : ''}; Max-Age=0`);
   if (!DASH_SECRET || !DASHBOARD_URL) { // no portal wired up — plain page
     res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -166,10 +169,13 @@ function logout(req, res) {
   // full sign-out: also end the portal session and land on its login page —
   // otherwise the portal's still-live session would sign us right back in.
   // The exp timestamp is HMAC-signed with the shared secret so a third-party
-  // page can't force-logout the user (logout CSRF).
+  // page can't force-logout the user (logout CSRF). return= sends the next
+  // login back to the user's entry point: monitor → its login chain again
+  // (url.intended round-trip lands them on the monitor), portal → plain login.
   const exp = Math.floor(Date.now() / 1000) + 60;
   const sig = crypto.createHmac('sha256', DASH_SECRET).update(String(exp)).digest('hex');
-  res.writeHead(302, { Location: `${new URL('/monitor/signout', DASHBOARD_URL).href}?exp=${exp}&sig=${sig}` });
+  const back = entry === 'monitor' ? '&return=monitor' : '';
+  res.writeHead(302, { Location: `${new URL('/monitor/signout', DASHBOARD_URL).href}?exp=${exp}&sig=${sig}${back}` });
   return res.end();
 }
 
@@ -202,7 +208,12 @@ function exchangeLogin(req, res, url) {
   usedLinks.set(jti, claims.exp * 1000);
   const sid = rnd();
   for (const [k, v] of sessions) if (v.expiresAt < Date.now()) sessions.delete(k);
-  sessions.set(sid, { name: claims.name || claims.email || 'user', email: claims.email || '' });
+  sessions.set(sid, {
+    name: claims.name || claims.email || 'user',
+    email: claims.email || '',
+    // where the session was entered from — logout sends the next login back there
+    entry: claims.via === 'monitor' ? 'monitor' : 'portal',
+  });
   res.setHeader('Set-Cookie', cookieHeader(sid));
   res.writeHead(302, { Location: '/' });
   return res.end();
