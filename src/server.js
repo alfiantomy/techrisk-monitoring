@@ -158,12 +158,19 @@ function loginRedirect(req, res) {
 
 function logout(req, res) {
   sessions.delete(parseCookies(req).sid);
-  // plain page, not a redirect to /auth/login — the portal's still-live session
-  // would mint a fresh link and sign the user right back in, hiding the logout
   res.setHeader('Set-Cookie', `sid=; HttpOnly; Path=/; SameSite=Lax${COOKIE_SECURE ? '; Secure' : ''}; Max-Age=0`);
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  return res.end('Signed out of TechRisk Monitor. Your TechRisk Portal session is untouched — '
-    + 'reopen the monitor from the portal (or just visit it again) to sign in.');
+  if (!DASH_SECRET || !DASHBOARD_URL) { // no portal wired up — plain page
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end('Signed out of TechRisk Monitor.');
+  }
+  // full sign-out: also end the portal session and land on its login page —
+  // otherwise the portal's still-live session would sign us right back in.
+  // The exp timestamp is HMAC-signed with the shared secret so a third-party
+  // page can't force-logout the user (logout CSRF).
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const sig = crypto.createHmac('sha256', DASH_SECRET).update(String(exp)).digest('hex');
+  res.writeHead(302, { Location: `${new URL('/monitor/signout', DASHBOARD_URL).href}?exp=${exp}&sig=${sig}` });
+  return res.end();
 }
 
 // Link-in from the dashboard: token = base64url(JSON claims) + '.' + hex HMAC.
